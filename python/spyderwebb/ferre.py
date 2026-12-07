@@ -103,6 +103,8 @@ def interp(pars,wave=None,cont=None,ncont=None,grid='jwstgiant5b.dat',
        Array of parameters/labels.  This can be a 2D array [Nstars,Nlabels].
     wave : numpy array, optional
        Output wavelengths.  By default, all wavelengths of the grid are used.
+         This can be a 2D array [Nobj,Nwave] with different wavelengths for
+         each object (all rows must have the same length; pad short ones).
     cont : int, optional
        FERRE "cont" continuum parameter.
     ncont : int, optional
@@ -116,7 +118,8 @@ def interp(pars,wave=None,cont=None,ncont=None,grid='jwstgiant5b.dat',
     lsffwhm : numpy array, optional
        Gaussian FWHM (in library pixels) to smooth each library pixel by
          before resampling onto the output wavelengths (FERRE LSF=4).
-         Must have NPIX elements.  Default is no smoothing.
+         Must have NPIX elements.  A 2D array [Nobj,NPIX] gives a different
+         LSF for each object (FERRE LSF=14).  Default is no smoothing.
 
     Returns
     -------
@@ -185,22 +188,39 @@ def interp(pars,wave=None,cont=None,ncont=None,grid='jwstgiant5b.dat',
         lines += ["CONT = "+str(cont)]      # Running mean normalization
         lines += ["NCONT = "+str(ncont)]     # Npixel for running mean
     if lsffwhm is not None:
-        # 2D Gaussian LSF, the same for all objects: one FWHM (in library
-        #   pixels) per library pixel.  FERRE convolves the library spectrum
-        #   and then resamples it onto the output wavelengths (WINTER=2).
-        if len(lsffwhm) != info['NPIX']:
+        # 2D Gaussian LSF: one FWHM (in library pixels) per library pixel.
+        #   FERRE convolves the library spectrum and then resamples it onto
+        #   the output wavelengths (WINTER=2).  1D input: the same LSF for all
+        #   objects (LSF=4).  2D input: one row per object (LSF=14).
+        lsffwhm = np.asarray(lsffwhm)
+        if lsffwhm.shape[-1] != info['NPIX']:
             os.chdir(curdir)
             raise ValueError('lsffwhm must have NPIX='+str(info['NPIX'])+' elements')
-        lines += ["LSF = 4"]
         lines += ["LSFFILE = 'ferre.lsf'"]
-        dln.writelines('ferre.lsf',' '.join(['{:.5f}'.format(f) for f in lsffwhm]))
+        if lsffwhm.ndim==2:
+            if lsffwhm.shape[0] != nobj:
+                os.chdir(curdir)
+                raise ValueError('2D lsffwhm must have one row per object')
+            lines += ["LSF = 14"]
+            dln.writelines('ferre.lsf',[' '.join(['{:.5f}'.format(f) for f in row]) for row in lsffwhm])
+        else:
+            lines += ["LSF = 4"]
+            dln.writelines('ferre.lsf',' '.join(['{:.5f}'.format(f) for f in lsffwhm]))
     lines += ["ERRBAR = 1"]
     lines += ["/"]
     dln.writelines('input.nml',lines)
 
     # Write the .wav file
     if wave is not None:
-        wlines = ''.join(['{:14.5E}'.format(w) for w in wave]) 
+        wave = np.asarray(wave)
+        if wave.ndim==2:
+            # one row of wavelengths per object (FERRE reads one line per object)
+            if wave.shape[0] != nobj:
+                os.chdir(curdir)
+                raise ValueError('2D wave must have one row per object')
+            wlines = [''.join(['{:14.5E}'.format(w) for w in row]) for row in wave]
+        else:
+            wlines = ''.join(['{:14.5E}'.format(w) for w in wave])
         dln.writelines('ferre.wav',wlines)
         
     # Write the IPF file
@@ -1333,7 +1353,7 @@ def _prepvisit(spec,vrel,loggrelation,grid,contmethod,cdegree,uselsf,gridfwhm=No
 
 def jointfit(speclist,vrel,loggrelation=False,grid='jwstgiant5b.dat',initgrid=True,
              outlier=True,contmethod='joint',cdegree=None,uselsf=False,gridfwhm=None,
-             lsfscale=1.0,verbose=False):
+             lsfscale=1.0,batch=True,verbose=False):
     """
     Fit all the visit spectra of one star simultaneously with a single set of
     labels.  Each visit keeps its own pixels (no resampling, which matters
@@ -1346,6 +1366,12 @@ def jointfit(speclist,vrel,loggrelation=False,grid='jwstgiant5b.dat',initgrid=Tr
        List of Spec1D visit spectra of the same star.
     vrel : list
        Doppler shift (km/s) of each visit.
+    batch : bool, optional
+       Compute all visits (and all Jacobian steps) in a single FERRE call per
+         model/Jacobian evaluation, with one wavelength array and one LSF per
+         visit (FERRE LSF=14), so the grid is loaded once instead of once per
+         visit.  Default is True.  batch=False calls FERRE separately for
+         each visit.
     Other parameters are as in cfit().
 
     Returns
@@ -1381,11 +1407,82 @@ def jointfit(speclist,vrel,loggrelation=False,grid='jwstgiant5b.dat',initgrid=Tr
         err = np.concatenate([p['err'] for p in pspecs])
         return flux,err
 
+    # Batched evaluation: one FERRE call for several label sets x all visits.
+    #   Each object is (label set, visit), with that visit's wavelengths
+    #   (padded to a common length with the last wavelength) and LSF.
+    maxpix = np.max(npix)
+    wavepad = np.zeros((nvisits,maxpix))
+    for i,p in enumerate(pspecs):
+        wavepad[i,:npix[i]] = p['wave']
+        wavepad[i,npix[i]:] = p['wave'][-1]
+    lsfrows = None
+    if uselsf:
+        lsfrows = np.vstack([fr.lsffwhm for fr in frs])
+    gridbase = os.path.basename(fr0.gridfile)
+    griddir = os.path.dirname(fr0.gridfile)
+    cache = {}
+
+    def evalmodels(parsets):
+        """ Models of all visits for each label set (fit labels), concatenated [Nset,Npixtot]."""
+        parsets = np.atleast_2d(parsets)
+        nset = parsets.shape[0]
+        if loggrelation:
+            fullpars = np.array([fr0.getlogg(ps) for ps in parsets])
+        else:
+            fullpars = parsets
+        objpars = np.repeat(fullpars,nvisits,axis=0)    # set-major, visit-minor
+        objwave = np.tile(wavepad,(nset,1))
+        objlsf = np.tile(lsfrows,(nset,1)) if lsfrows is not None else None
+        for fr in frs:
+            fr.ncall += 1
+        o = interp(objpars,wave=objwave,grid=gridbase,griddir=griddir,lsffwhm=objlsf)
+        mflux = np.atleast_2d(o['flux'])
+        out = np.zeros((nset,edges[-1]))
+        for s in range(nset):
+            for i,fr in enumerate(frs):
+                m = mflux[s*nvisits+i,:npix[i]]
+                out[s,edges[i]:edges[i+1]] = fr.applyjointcont(m)
+        return out
+
     def model(x,*pars):
-        return np.concatenate([fr.model(p['wave'],*pars) for fr,p in zip(frs,pspecs)])
+        if not batch:
+            return np.concatenate([fr.model(p['wave'],*pars) for fr,p in zip(frs,pspecs)])
+        key = tuple(np.round(pars,8))
+        if key not in cache:
+            cache.clear()
+            cache[key] = evalmodels(np.array(pars))[0]
+        return cache[key]
 
     def jac(x,*pars):
-        return np.vstack([fr.jac(p['wave'],*pars) for fr,p in zip(frs,pspecs)])
+        if not batch:
+            return np.vstack([fr.jac(p['wave'],*pars) for fr,p in zip(frs,pspecs)])
+        # same finite-difference steps as FERRE.jac()
+        fitind = np.arange(fr0.nlabels)
+        if loggrelation:
+            fitind = np.delete(fitind,fr0.loggind)
+        pars = np.array(pars,float)
+        parsets = [pars]
+        steps = []
+        for j,k in enumerate(fitind):
+            step = 0.1*fr0.steps[k]
+            if pars[j]+step > fr0.ranges[k,1]:
+                step *= -1
+            tpars = pars.copy()
+            tpars[j] += step
+            parsets.append(tpars)
+            steps.append(step)
+        key = tuple(np.round(pars,8))
+        if key in cache:
+            f0 = cache[key]
+            f1 = evalmodels(np.array(parsets[1:]))
+        else:
+            mm = evalmodels(np.array(parsets))
+            f0,f1 = mm[0],mm[1:]
+            cache.clear()
+            cache[key] = f0
+        for fr in frs:
+            fr.njac += 1
+        return ((f1-f0[None,:])/np.array(steps)[:,None]).T
 
     flux,err = getdata()
 
@@ -1402,9 +1499,28 @@ def jointfit(speclist,vrel,loggrelation=False,grid='jwstgiant5b.dat',initgrid=Tr
             gridlist.append(np.arange(nsample)*step1+fr0.ranges[k,0]+step1*0.5)
         gridpars = np.vstack([g.flatten() for g in np.meshgrid(*gridlist,indexing='ij')]).T
         chisqarr = np.zeros(gridpars.shape[0])
-        for fr,p in zip(frs,pspecs):
-            sg = fr(gridpars,wave=p['wave'])
-            chisqarr += np.sum((sg['flux']-p['flux'])**2/p['err']**2,axis=1)
+        if batch:
+            # One FERRE call: all models on the library wavelengths (1 A) with the
+            #   mean visit LSF, then interpolated onto each visit's pixels.  This
+            #   only sets the starting point of the fit.
+            if loggrelation:
+                gfull = np.array([fr0.getlogg(g) for g in gridpars])
+            else:
+                gfull = gridpars
+            meanlsf = np.mean(lsfrows,axis=0) if lsfrows is not None else None
+            for fr in frs:
+                fr.ncall += 1
+            lo = interp(gfull,grid=gridbase,griddir=griddir,lsffwhm=meanlsf)
+            lflux = np.atleast_2d(lo['flux'])
+            lwave = fr0.info['WAVELENGTH']
+            for fr,p in zip(frs,pspecs):
+                for g in range(gridpars.shape[0]):
+                    m = fr.applyjointcont(np.interp(p['wave'],lwave,lflux[g,:]))
+                    chisqarr[g] += np.sum((m-p['flux'])**2/p['err']**2)
+        else:
+            for fr,p in zip(frs,pspecs):
+                sg = fr(gridpars,wave=p['wave'])
+                chisqarr += np.sum((sg['flux']-p['flux'])**2/p['err']**2,axis=1)
         estimates = gridpars[np.argmin(chisqarr),:]
         if verbose:
             print('Initial estimates: ',estimates)
@@ -1438,6 +1554,7 @@ def jointfit(speclist,vrel,loggrelation=False,grid='jwstgiant5b.dat',initgrid=Tr
                     p['flux'] = flux[edges[i]:edges[i+1]]
                     p['err'] = err[edges[i]:edges[i+1]]
                     fr.setjointcont(p['wave'],p['flux'],p['err'],p['order'],degree=cdegree)
+                cache.clear()   # the continuum changed, so cached models are stale
                 try:
                     pars,pcov = dofit(pars,flux,err)
                     bestmodel = model(None,*pars)
