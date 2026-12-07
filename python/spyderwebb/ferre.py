@@ -479,7 +479,7 @@ class FERRE(object):
         """ Turn off the joint continuum."""
         self._jointcont = None
 
-    def setlsf(self,wave,sigma,verbose=False):
+    def setlsf(self,wave,sigma,gridfwhm=None,lsfscale=1.0,verbose=False):
         """
         Smooth the library to the observed Gaussian LSF on the fly (FERRE LSF=4).
 
@@ -489,19 +489,29 @@ class FERRE(object):
            Observed wavelengths, in the same frame as the library (air, rest frame).
         sigma : numpy array
            Gaussian LSF sigma of the observed spectrum at each wavelength, in A.
+        gridfwhm : float, optional
+           The library's own Gaussian FWHM in A, constant with wavelength (the
+           JWST synspec grids are smoothed to a constant FWHM in A, and their
+           RESOLUTION header values are not reliable).  By default the library
+           is assumed to have constant resolving power RESOLUTION.
+        lsfscale : float, optional
+           Multiply the observed sigma by this factor (to test the LSF width).
+           Default is 1.0.
 
-        The library is assumed to have a Gaussian LSF with constant resolution
-        RESOLUTION (from its header), so the extra smoothing per library pixel is
-        sqrt(sigma_obs^2 - sigma_lib^2).  Where the library is already broader
-        than the data no smoothing is applied (the model will then be too broad):
-        use a library with higher resolution than the data everywhere.
+        The extra smoothing per library pixel is sqrt(sigma_obs^2 - sigma_lib^2).
+        Where the library is already broader than the data no smoothing is
+        applied (the model will then be too broad): use a library with higher
+        resolution than the data everywhere.
         """
         lwave = self.info['WAVELENGTH']
         dw = np.median(np.diff(lwave))
         si = np.argsort(wave)
         # sigma at the library wavelengths (constant beyond the ends)
-        lsig = np.interp(lwave,np.asarray(wave)[si],np.asarray(sigma)[si])
-        siglib = lwave/float(self.resolution)/2.3548
+        lsig = lsfscale*np.interp(lwave,np.asarray(wave)[si],np.asarray(sigma)[si])
+        if gridfwhm is not None:
+            siglib = np.zeros(len(lwave))+float(gridfwhm)/2.3548
+        else:
+            siglib = lwave/float(self.resolution)/2.3548
         diff2 = lsig**2-siglib**2
         # fraction of the observed range where the library is too broad
         inrange = (lwave>=np.min(wave)) & (lwave<=np.max(wave))
@@ -978,7 +988,7 @@ def specprep(spec,vrel=None):
 
 def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
          initgrid=True,outlier=True,contmethod='joint',cdegree=None,uselsf=False,
-         verbose=False):
+         gridfwhm=None,lsfscale=1.0,verbose=False):
     """ 
     Fit spectrum with curve_fit running FERRE to get the models
     for each set of parameters.
@@ -1018,6 +1028,11 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
          on the fly with FERRE LSF=4.  The library must have a higher
          resolution than the data everywhere.  Default is False (the
          library's own constant resolution is used, as before).
+    gridfwhm : float, optional
+       With uselsf, the library's own constant Gaussian FWHM in A (e.g. 2.0 for
+         the 2025 jwstgiant5/jwstgiant8 grids).  Default: use the header RESOLUTION.
+    lsfscale : float, optional
+       With uselsf, scale the measured LSF sigma by this factor.  Default 1.0.
 
     Returns
     -------
@@ -1102,7 +1117,8 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
             gsig = np.isfinite(pspec['lsfsigma'])
             if np.sum(gsig)==0:
                 raise ValueError('uselsf=True but the spectrum has no Gaussian LSF')
-            fr.setlsf(pspec['wave'][gsig],pspec['lsfsigma'][gsig],verbose=verbose)
+            fr.setlsf(pspec['wave'][gsig],pspec['lsfsigma'][gsig],gridfwhm=gridfwhm,
+                      lsfscale=lsfscale,verbose=verbose)
         fr.outwave = pspec['wave']
         estimates = np.mean(fr.ranges,axis=1)
         if loggrelation:
@@ -1291,7 +1307,8 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
     return out,tab
 
 
-def _prepvisit(spec,vrel,loggrelation,grid,contmethod,cdegree,uselsf,verbose=False):
+def _prepvisit(spec,vrel,loggrelation,grid,contmethod,cdegree,uselsf,gridfwhm=None,
+               lsfscale=1.0,verbose=False):
     """ Prepare one visit spectrum and its own FERRE model object (continuum, LSF)."""
     spec.vrel = vrel
     fr = FERRE(loggrelation=loggrelation,grid=grid,verbose=(verbose>1))
@@ -1308,13 +1325,15 @@ def _prepvisit(spec,vrel,loggrelation,grid,contmethod,cdegree,uselsf,verbose=Fal
         gsig = np.isfinite(pspec['lsfsigma'])
         if np.sum(gsig)==0:
             raise ValueError('uselsf=True but the spectrum has no Gaussian LSF')
-        fr.setlsf(pspec['wave'][gsig],pspec['lsfsigma'][gsig],verbose=verbose)
+        fr.setlsf(pspec['wave'][gsig],pspec['lsfsigma'][gsig],gridfwhm=gridfwhm,
+                  lsfscale=lsfscale,verbose=verbose)
     fr.outwave = pspec['wave']
     return fr,pspec
 
 
 def jointfit(speclist,vrel,loggrelation=False,grid='jwstgiant5b.dat',initgrid=True,
-             outlier=True,contmethod='joint',cdegree=None,uselsf=False,verbose=False):
+             outlier=True,contmethod='joint',cdegree=None,uselsf=False,gridfwhm=None,
+             lsfscale=1.0,verbose=False):
     """
     Fit all the visit spectra of one star simultaneously with a single set of
     labels.  Each visit keeps its own pixels (no resampling, which matters
@@ -1342,7 +1361,8 @@ def jointfit(speclist,vrel,loggrelation=False,grid='jwstgiant5b.dat',initgrid=Tr
 
     """
     nvisits = len(speclist)
-    visits = [_prepvisit(speclist[i],vrel[i],loggrelation,grid,contmethod,cdegree,uselsf,verbose)
+    visits = [_prepvisit(speclist[i],vrel[i],loggrelation,grid,contmethod,cdegree,uselsf,
+                         gridfwhm,lsfscale,verbose)
               for i in range(nvisits)]
     frs = [v[0] for v in visits]
     pspecs = [v[1] for v in visits]
