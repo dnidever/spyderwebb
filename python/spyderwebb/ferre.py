@@ -227,11 +227,11 @@ def interp(pars,wave=None,cont=None,ncont=None,grid='jwstgiant5b.dat',
     if np.array(pars).ndim==2:
         flines = []
         for i in range(nobj):
-            fmt = 'test{:d}'+npars*' {:.3f}'
+            fmt = 'test{:d}'+npars*' {:.6f}'
             flines += [fmt.format(i+1,*pars[i,:])]
     else:
         nstars = 1
-        fmt = 'test1'+len(pars)*' {:.3f}'
+        fmt = 'test1'+len(pars)*' {:.6f}'
         flines = fmt.format(*pars)
     dln.writelines('ferre.ipf',flines)
     
@@ -558,6 +558,11 @@ class FERRE(object):
         else:
             alpha = 0.0
         logg = self.logg_model([teff,feh,alpha],border='extrapolate')
+        # Keep logg strictly inside the grid: FERRE returns -1000 for every
+        #   pixel at (or beyond) the edge of a label range, e.g. logg=3.0 exactly
+        lo,hi = self.ranges[self.loggind]
+        eps = 1e-3*self.steps[self.loggind]
+        logg = np.clip(logg,lo+eps,hi-eps)
         newpars[self.loggind] = logg
         return newpars
 
