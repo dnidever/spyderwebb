@@ -93,7 +93,7 @@ def gridinfo(filename):
 
 
 def interp(pars,wave=None,cont=None,ncont=None,grid='jwstgiant5b.dat',
-           griddir=None,ferresrc=None):
+           griddir=None,ferresrc=None,lsffwhm=None):
     """
     Interpolate in the FERRE grid.
 
@@ -113,6 +113,10 @@ def interp(pars,wave=None,cont=None,ncont=None,grid='jwstgiant5b.dat',
        Directory of the FERRE grids.
     ferresrc : str, optional
        Filename of FERRE executable.
+    lsffwhm : numpy array, optional
+       Gaussian FWHM (in library pixels) to smooth each library pixel by
+         before resampling onto the output wavelengths (FERRE LSF=4).
+         Must have NPIX elements.  Default is no smoothing.
 
     Returns
     -------
@@ -180,6 +184,16 @@ def interp(pars,wave=None,cont=None,ncont=None,grid='jwstgiant5b.dat',
     if cont is not None:
         lines += ["CONT = "+str(cont)]      # Running mean normalization
         lines += ["NCONT = "+str(ncont)]     # Npixel for running mean
+    if lsffwhm is not None:
+        # 2D Gaussian LSF, the same for all objects: one FWHM (in library
+        #   pixels) per library pixel.  FERRE convolves the library spectrum
+        #   and then resamples it onto the output wavelengths (WINTER=2).
+        if len(lsffwhm) != info['NPIX']:
+            os.chdir(curdir)
+            raise ValueError('lsffwhm must have NPIX='+str(info['NPIX'])+' elements')
+        lines += ["LSF = 4"]
+        lines += ["LSFFILE = 'ferre.lsf'"]
+        dln.writelines('ferre.lsf',' '.join(['{:.5f}'.format(f) for f in lsffwhm]))
     lines += ["ERRBAR = 1"]
     lines += ["/"]
     dln.writelines('input.nml',lines)
@@ -206,17 +220,20 @@ def interp(pars,wave=None,cont=None,ncont=None,grid='jwstgiant5b.dat',
     try:
         #result = subprocess.check_output([ferresrc],stderr=subprocess.STDOUT)
         result = subprocess.run([ferresrc],capture_output=True)
-    except:
+    except Exception:
         #traceback.print_exc()
         pass
 
+    # Go back to the original directory before raising any errors
     if os.path.exists('ferre.mdl')==False:
+        os.chdir(curdir)
         raise ValueError('ferre.mdl not found in '+tmpdir)
-    
+
     # Read the output
     mlines = dln.readlines('ferre.mdl')
     if len(mlines)==0:
-        raise ValueError('ferre.mdl is blank')
+        os.chdir(curdir)
+        raise ValueError('ferre.mdl is blank in '+tmpdir)
     if nobj==1:
         mlines = mlines[0]
         mflux = np.array(mlines.split()).astype(float)
@@ -284,7 +301,9 @@ class FERRE(object):
         self.verbose = verbose
         self.ncall = 0
         self.njac = 0
-        
+        self._jointcont = None   # set with setjointcont()
+        self.lsffwhm = None      # set with setlsf()
+
         # Use logg relation
         if loggrelation:
             # Get logg label
@@ -383,10 +402,19 @@ class FERRE(object):
 
         self.ncall += 1
         out = interp(newpars,wave=wave,grid=os.path.basename(self.gridfile),
-                     griddir=os.path.dirname(self.gridfile))
+                     griddir=os.path.dirname(self.gridfile),lsffwhm=self.lsffwhm)
         
+        # Joint continuum: scale each model by the per-order polynomial that
+        #   best matches the data (see setjointcont)
+        if self._jointcont is not None and norm==True:
+            flux = out['flux'].copy()
+            if nobj==1:
+                out['flux'] = self.applyjointcont(flux)
+            else:
+                for i in range(nobj):
+                    out['flux'][i,:] = self.applyjointcont(flux[i,:])
         # Now do the continuum normalization
-        if cnorder is not None and norm==True:
+        elif cnorder is not None and norm==True:
             wave = out['wave']
             flux = out['flux'].copy()
             if nobj==1:
@@ -396,6 +424,97 @@ class FERRE(object):
                     out['flux'][i,:] = self.normalize(wave,flux[i,:])
 
         return out
+
+    def setjointcont(self,wave,flux,err,order,degree=None):
+        """
+        Turn on the joint (multiplicative) continuum.  Every model returned
+        afterwards is multiplied by the polynomial (one per order/detector)
+        that best matches the data in a weighted least-squares sense, i.e.
+        flux ~ model * cont, so the data never have to be normalized.
+
+        Parameters
+        ----------
+        wave, flux, err : numpy array
+           The observed spectrum (as returned by specprep).
+        order : numpy array
+           Order/detector index of each pixel.
+        degree : int or list, optional
+           Legendre polynomial degree per order.  By default it scales with
+           the wavelength span of the order: round(span/1000A), clipped to 2-6.
+        """
+        uorder = np.unique(order)
+        if degree is None:
+            degree = []
+            for o in uorder:
+                span = np.ptp(wave[order==o])
+                degree.append(int(np.clip(np.round(span/1000.0),2,6)))
+        elif np.ndim(degree)==0:
+            degree = [int(degree)]*len(uorder)
+        weight = 1/np.asarray(err,float)
+        weight[~np.isfinite(weight)] = 0.0
+        blocks = []
+        for o,deg in zip(uorder,degree):
+            ind, = np.where(order==o)
+            w = wave[ind]
+            x = 2*(w-w.min())/np.ptp(w)-1    # -1 to +1
+            basis = np.polynomial.legendre.legvander(x,deg)   # [npix, deg+1]
+            blocks.append({'ind':ind,'basis':basis,'degree':deg})
+        self._jointcont = {'flux':np.asarray(flux,float),'weight':weight,'blocks':blocks}
+
+    def applyjointcont(self,model,retcont=False):
+        """ Multiply a (normalized) model by the best-fitting per-order continuum."""
+        jc = self._jointcont
+        cont = np.ones(len(model))
+        for b in jc['blocks']:
+            ind = b['ind']
+            w = jc['weight'][ind]
+            design = model[ind,None]*b['basis']*w[:,None]
+            coef,_,_,_ = np.linalg.lstsq(design,jc['flux'][ind]*w,rcond=None)
+            cont[ind] = b['basis'] @ coef
+        if retcont:
+            return model*cont,cont
+        return model*cont
+
+    def clearjointcont(self):
+        """ Turn off the joint continuum."""
+        self._jointcont = None
+
+    def setlsf(self,wave,sigma,verbose=False):
+        """
+        Smooth the library to the observed Gaussian LSF on the fly (FERRE LSF=4).
+
+        Parameters
+        ----------
+        wave : numpy array
+           Observed wavelengths, in the same frame as the library (air, rest frame).
+        sigma : numpy array
+           Gaussian LSF sigma of the observed spectrum at each wavelength, in A.
+
+        The library is assumed to have a Gaussian LSF with constant resolution
+        RESOLUTION (from its header), so the extra smoothing per library pixel is
+        sqrt(sigma_obs^2 - sigma_lib^2).  Where the library is already broader
+        than the data no smoothing is applied (the model will then be too broad):
+        use a library with higher resolution than the data everywhere.
+        """
+        lwave = self.info['WAVELENGTH']
+        dw = np.median(np.diff(lwave))
+        si = np.argsort(wave)
+        # sigma at the library wavelengths (constant beyond the ends)
+        lsig = np.interp(lwave,np.asarray(wave)[si],np.asarray(sigma)[si])
+        siglib = lwave/float(self.resolution)/2.3548
+        diff2 = lsig**2-siglib**2
+        # fraction of the observed range where the library is too broad
+        inrange = (lwave>=np.min(wave)) & (lwave<=np.max(wave))
+        self.lsf_toobroad = np.mean(diff2[inrange] < 0)
+        if self.lsf_toobroad>0 and verbose:
+            print('Library is broader than the data LSF over {:.0f}% of the observed range'.format(100*self.lsf_toobroad))
+        extra = np.sqrt(np.maximum(diff2,0.0))
+        # FWHM in library pixels; FERRE needs a small positive value
+        self.lsffwhm = np.maximum(2.3548*extra/dw,0.05)
+
+    def clearlsf(self):
+        """ Turn off the on-the-fly LSF smoothing."""
+        self.lsffwhm = None
         
     def getlogg(self,pars):
         """ Get logg from the logg relation and fill it into the parameter array where it belongs."""
@@ -483,9 +602,9 @@ class FERRE(object):
                 continue
             targs = np.array(copy.deepcopy(fullargs))
             step = 0.1*self.steps[i]
-            # Check boundaries, if above upper boundary
-            #   go the opposite way
-            if targs[i]>self.ranges[i,1]:
+            # Check boundaries, if the step would go above the upper
+            #   boundary then go the opposite way
+            if targs[i]+step > self.ranges[i,1]:
                 step *= -1
             targs[i] += step
             # Remove dummy logg if using logg relation
@@ -799,7 +918,9 @@ def specprep(spec,vrel=None):
     err = np.array([])
     wave = np.array([])
     mask = np.array([])
-    for sp in spec:
+    order = np.array([],int)
+    lsfsigma = np.array([])
+    for iorder,sp in enumerate(spec):
         # trim edge pixels
         logood = np.where(sp.mask==False)[0][0]
         higood = np.where(sp.mask==False)[0][-1]
@@ -808,18 +929,28 @@ def specprep(spec,vrel=None):
         err = np.concatenate((err,sp.err[slc]))
         wave = np.concatenate((wave,sp.wave[slc]))
         mask = np.concatenate((mask,sp.mask[slc]))
+        order = np.concatenate((order,np.zeros(len(sp.flux[slc]),int)+iorder))
+        # Gaussian LSF sigma (A) for each pixel, if available
+        try:
+            sig = spec.lsf.sigma(np.arange(len(sp.flux)),order=iorder)
+            lsfsigma = np.concatenate((lsfsigma,np.asarray(sig)[slc]))
+        except Exception:
+            lsfsigma = np.concatenate((lsfsigma,np.full(len(sp.flux[slc]),np.nan)))
     # Remove Doppler shift
     if vrel is None:
         if hasattr(spec,'vrel')==False:
             raise ValueError('No vrel to use')
         vrel = spec.vrel
     wave /= (1+vrel/cspeed)
+    lsfsigma /= (1+vrel/cspeed)   # rest-frame LSF width
     # Trim wavelengths that are too large
     gd, = np.where(wave < 17990)
     flux = flux[gd]
     err = err[gd]
     wave = wave[gd]
     mask = mask[gd]
+    order = order[gd]
+    lsfsigma = lsfsigma[gd]
     # Grow bad mask by ~20 pixels
     oldmask = mask.copy()
     mask = np.convolve(mask,np.ones(61),mode='same').astype(bool)
@@ -840,11 +971,14 @@ def specprep(spec,vrel=None):
     out['flux'] = flux
     out['err'] = err
     out['wave'] = wave
+    out['order'] = order
+    out['lsfsigma'] = lsfsigma
     return out
 
 
 def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
-         initgrid=True,outlier=True,verbose=False):
+         initgrid=True,outlier=True,contmethod='joint',cdegree=None,uselsf=False,
+         verbose=False):
     """ 
     Fit spectrum with curve_fit running FERRE to get the models
     for each set of parameters.
@@ -867,6 +1001,23 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
          of pixels for the running mean.
     loggrelation : bool, optional
        Use the logg-relation as a function of Teff/feh/alpha.
+    contmethod : str, optional
+       How the continuum is handled.
+         'joint'       the observed spectrum is not normalized; each model is
+                       multiplied by the per-detector Legendre polynomial that
+                       best matches the data (weighted least squares).  Default.
+         'percentile'  the old method: the data and each model are normalized
+                       separately with a polynomial through the 90th
+                       percentile.  This biases [M/H] and [alpha/M] by
+                       ~0.1-0.2 dex in mock tests.
+    cdegree : int or list, optional
+       Polynomial degree(s) per detector for contmethod='joint'.  By default
+         round(wavelength span/1000A), clipped to 2-6.
+    uselsf : bool, optional
+       Smooth the library to each spectrum's measured Gaussian LSF (spec.lsf)
+         on the fly with FERRE LSF=4.  The library must have a higher
+         resolution than the data everywhere.  Default is False (the
+         library's own constant resolution is used, as before).
 
     Returns
     -------
@@ -928,20 +1079,36 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
         fr = FERRE(loggrelation=loggrelation,grid=grid,verbose=(verbose>1))
         # Prepare spectrum for FERRE
         pspec = specprep(spec)
-        # Now normalize
-        newflux = fr.normalize(pspec['wave'],pspec['flux'])
-        cont = pspec['flux']/newflux
         pspec['oflux'] = pspec['flux']
-        pspec['oerr'] = pspec['err']        
-        pspec['flux'] = newflux
-        pspec['err'] = pspec['oerr']/cont      
-        # Normalize
+        pspec['oerr'] = pspec['err']
+        if contmethod=='joint':
+            # Only rescale by a constant (for numerical convenience); the
+            #   continuum shape is fit jointly with every model
+            gd = pspec['err'] < 1e9
+            scale = np.median(pspec['flux'][gd])
+            pspec['flux'] = pspec['oflux']/scale
+            pspec['err'] = pspec['oerr']/scale
+            fr.setjointcont(pspec['wave'],pspec['flux'],pspec['err'],
+                            pspec['order'],degree=cdegree)
+        elif contmethod=='percentile':
+            # Now normalize
+            newflux = fr.normalize(pspec['wave'],pspec['flux'])
+            cont = pspec['flux']/newflux
+            pspec['flux'] = newflux
+            pspec['err'] = pspec['oerr']/cont
+        else:
+            raise ValueError('contmethod must be joint or percentile')
+        if uselsf:
+            gsig = np.isfinite(pspec['lsfsigma'])
+            if np.sum(gsig)==0:
+                raise ValueError('uselsf=True but the spectrum has no Gaussian LSF')
+            fr.setlsf(pspec['wave'][gsig],pspec['lsfsigma'][gsig],verbose=verbose)
         fr.outwave = pspec['wave']
         estimates = np.mean(fr.ranges,axis=1)
         if loggrelation:
             #estimates = [4500.0,-1.0,0.0]
-            estimates = np.delete(estimates,1)
-            bounds = [np.delete(fr.ranges[:,0],1),np.delete(fr.ranges[:,1],1)]            
+            estimates = np.delete(estimates,fr.loggind)
+            bounds = [np.delete(fr.ranges[:,0],fr.loggind),np.delete(fr.ranges[:,1],fr.loggind)]
         else:
             #estimates = [4500.0,2.5,-1.0,0.0]
             bounds = [fr.ranges[:,0],fr.ranges[:,1]]
@@ -971,10 +1138,12 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
             #     agrid = np.arange(nsample)*astep+fr.ranges[3,0]+astep*0.5  
             #     tgrid2d,ggrid2d,mgrid2d,agrid2d = np.meshgrid(tgrid,ggrid,mgrid,agrid)
             #     gridpars = np.vstack((tgrid2d.flatten(),ggrid2d.flatten(),mgrid2d.flatten(),agrid2d.flatten())).T
-            ndim = fr.nlabels
-            nlabelfit = fr.nlabels
+            # Only grid the labels that are being fit (logg is derived
+            # from the relation when loggrelation=True)
+            fitind = np.arange(fr.nlabels)
             if loggrelation:
-                nlabelfit -= 1
+                fitind = np.delete(fitind,fr.loggind)
+            nlabelfit = len(fitind)
             if 5**nlabelfit < 500:
                 nsample = 5
             elif 4**nlabelfit < 500:
@@ -982,15 +1151,13 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
             else:
                 nsample = 3
             gridlist = []
-            for i in range(ndim):
-                step1 = np.ptp(fr.ranges[i,:])/nsample
-                grid1 = np.arange(nsample)*step1+fr.ranges[i,0]+step1*0.5
+            for k in fitind:
+                step1 = np.ptp(fr.ranges[k,:])/nsample
+                grid1 = np.arange(nsample)*step1+fr.ranges[k,0]+step1*0.5
                 gridlist.append(grid1)
-            grid2dlist = np.meshgrid(*gridlist)
+            grid2dlist = np.meshgrid(*gridlist,indexing='ij')
             gridpars = np.vstack([g.flatten() for g in grid2dlist]).T
-            if loggrelation:
-                gridpars = np.delete(gridpars,1,axis=1)
-                
+
             if verbose:
                 print('Testing an initial grid of '+str(gridpars.shape[0])+' spectra')
             # Run FERRE
@@ -1033,17 +1200,17 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
                     'wave':pspec['wave'],'flux':pspec['flux'],'err':pspec['err'],
                     'model':bestmodel,'chisq':chisq,'loggrelation':loggrelation,'success':True}
             success = True
-        except:
+        except Exception:
             traceback.print_exc()
             success = False
-            out1 = {'success':False}
-                
+            out1 = {'index':i,'vrel':vrel1,'snr':spec.snr,'success':False}
+
         # Remove outliers and refit
         if success and outlier:
             diff = pspec['flux']-bestmodel
             med = np.median(diff)
             sig = dln.mad(diff)
-            bd, = np.where(np.abs(diff) > 3*sig)
+            bd, = np.where(np.abs(diff-med) > 3*sig)
             nbd = len(bd)
             if nbd>0:
                 if verbose:
@@ -1052,6 +1219,9 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
                 flux = pspec['flux'].copy()
                 err[bd] = 1e30
                 flux[bd] = bestmodel[bd]
+                # The joint continuum must also ignore the outliers
+                if contmethod=='joint':
+                    fr.setjointcont(pspec['wave'],flux,err,pspec['order'],degree=cdegree)
                 # Save original values
                 pars0 = pars
                 estimates = pars0
@@ -1061,7 +1231,8 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
                                           sigma=err,bounds=bounds,jac=fr.jac)
                     perror = np.sqrt(np.diag(pcov))
                     bestmodel = fr.model(pspec['wave'],*pars)
-                    chisq = np.sum((flux-bestmodel)**2/err**2)/len(flux)
+                    # reduced chisq over the pixels that were not masked as outliers
+                    chisq = np.sum((flux-bestmodel)**2/err**2)/(len(flux)-nbd)
 
                     # Get full parameters
                     if loggrelation:
@@ -1089,10 +1260,11 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
                             'flux':pspec['flux'],'err':pspec['err'],'mflux':flux,'merr':err,'noutlier':nbd,'model':bestmodel,
                             'chisq':chisq,'loggrelation':loggrelation,'success':True}
                     success = True
-                except:
+                except Exception:
+                    # Keep the first-pass fit (out1) if the outlier refit fails
                     traceback.print_exc()
-                    success = False
-                    out1 = {'success':False}
+                    if verbose:
+                        print('Outlier refit failed, keeping the first-pass fit')
                 
         #if verbose and success:
         #    print('Best parameters: ',out1['pars'])
@@ -1105,11 +1277,11 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
           ('perror',float,fr.nlabels),('chisq',float),('success',bool)]
     tab = np.zeros(len(out),dtype=np.dtype(dt))
     for i,o in enumerate(out):
+        tab['index'][i] = o['index']
+        tab['vrel'][i] = o['vrel']
+        tab['snr'][i] = o['snr']
         if o['success']:
-            tab['index'][i] = o['index']
-            tab['vrel'][i] = o['vrel']
-            tab['snr'][i] = o['snr']                        
-            tab['pars'][i] = o['pars']	 
+            tab['pars'][i] = o['pars']
             tab['perror'][i] = o['perror']
             tab['chisq'][i] = o['chisq']
             tab['success'][i] = o['success']
@@ -1117,3 +1289,162 @@ def cfit(slist,vrel,cont=1,ncont=0,loggrelation=False,grid='jwstgiant5b.dat',
 
         
     return out,tab
+
+
+def _prepvisit(spec,vrel,loggrelation,grid,contmethod,cdegree,uselsf,verbose=False):
+    """ Prepare one visit spectrum and its own FERRE model object (continuum, LSF)."""
+    spec.vrel = vrel
+    fr = FERRE(loggrelation=loggrelation,grid=grid,verbose=(verbose>1))
+    pspec = specprep(spec)
+    gd = pspec['err'] < 1e9
+    scale = np.median(pspec['flux'][gd])
+    pspec['flux'] = pspec['flux']/scale
+    pspec['err'] = pspec['err']/scale
+    if contmethod=='joint':
+        fr.setjointcont(pspec['wave'],pspec['flux'],pspec['err'],pspec['order'],degree=cdegree)
+    else:
+        raise ValueError('jointfit only supports contmethod=joint')
+    if uselsf:
+        gsig = np.isfinite(pspec['lsfsigma'])
+        if np.sum(gsig)==0:
+            raise ValueError('uselsf=True but the spectrum has no Gaussian LSF')
+        fr.setlsf(pspec['wave'][gsig],pspec['lsfsigma'][gsig],verbose=verbose)
+    fr.outwave = pspec['wave']
+    return fr,pspec
+
+
+def jointfit(speclist,vrel,loggrelation=False,grid='jwstgiant5b.dat',initgrid=True,
+             outlier=True,contmethod='joint',cdegree=None,uselsf=False,verbose=False):
+    """
+    Fit all the visit spectra of one star simultaneously with a single set of
+    labels.  Each visit keeps its own pixels (no resampling, which matters
+    for the undersampled NIRSpec spectra), its own Doppler shift, its own
+    per-detector continuum and, with uselsf=True, its own LSF.
+
+    Parameters
+    ----------
+    speclist : list
+       List of Spec1D visit spectra of the same star.
+    vrel : list
+       Doppler shift (km/s) of each visit.
+    Other parameters are as in cfit().
+
+    Returns
+    -------
+    out : dict
+       Best-fit parameters ('pars', 'perror', all labels), 'chisq' (reduced),
+       'nvisits', per-visit 'visitchisq', and 'success'.
+
+    Examples
+    --------
+
+    out = jointfit(speclist,vrel,loggrelation=True)
+
+    """
+    nvisits = len(speclist)
+    visits = [_prepvisit(speclist[i],vrel[i],loggrelation,grid,contmethod,cdegree,uselsf,verbose)
+              for i in range(nvisits)]
+    frs = [v[0] for v in visits]
+    pspecs = [v[1] for v in visits]
+    npix = [len(p['flux']) for p in pspecs]
+    edges = np.cumsum([0]+npix)
+    fr0 = frs[0]
+    if loggrelation:
+        bounds = [np.delete(fr0.ranges[:,0],fr0.loggind),np.delete(fr0.ranges[:,1],fr0.loggind)]
+        estimates = np.delete(np.mean(fr0.ranges,axis=1),fr0.loggind)
+    else:
+        bounds = [fr0.ranges[:,0],fr0.ranges[:,1]]
+        estimates = np.mean(fr0.ranges,axis=1)
+
+    def getdata():
+        flux = np.concatenate([p['flux'] for p in pspecs])
+        err = np.concatenate([p['err'] for p in pspecs])
+        return flux,err
+
+    def model(x,*pars):
+        return np.concatenate([fr.model(p['wave'],*pars) for fr,p in zip(frs,pspecs)])
+
+    def jac(x,*pars):
+        return np.vstack([fr.jac(p['wave'],*pars) for fr,p in zip(frs,pspecs)])
+
+    flux,err = getdata()
+
+    # Initial grid of models: total chisq over all visits
+    if initgrid:
+        fitind = np.arange(fr0.nlabels)
+        if loggrelation:
+            fitind = np.delete(fitind,fr0.loggind)
+        nlabelfit = len(fitind)
+        nsample = 5 if 5**nlabelfit < 500 else (4 if 4**nlabelfit < 500 else 3)
+        gridlist = []
+        for k in fitind:
+            step1 = np.ptp(fr0.ranges[k,:])/nsample
+            gridlist.append(np.arange(nsample)*step1+fr0.ranges[k,0]+step1*0.5)
+        gridpars = np.vstack([g.flatten() for g in np.meshgrid(*gridlist,indexing='ij')]).T
+        chisqarr = np.zeros(gridpars.shape[0])
+        for fr,p in zip(frs,pspecs):
+            sg = fr(gridpars,wave=p['wave'])
+            chisqarr += np.sum((sg['flux']-p['flux'])**2/p['err']**2,axis=1)
+        estimates = gridpars[np.argmin(chisqarr),:]
+        if verbose:
+            print('Initial estimates: ',estimates)
+
+    def dofit(estimates,flux,err):
+        pars,pcov = curve_fit(model,np.arange(len(flux)),flux,p0=estimates,
+                              sigma=err,bounds=bounds,jac=jac)
+        return pars,pcov
+
+    out = {'nvisits':nvisits,'success':False}
+    try:
+        pars,pcov = dofit(estimates,flux,err)
+        bestmodel = model(None,*pars)
+        nout = 0
+        if outlier:
+            diff = flux-bestmodel
+            gd = err < 1e9
+            med = np.median(diff[gd])
+            sig = dln.mad(diff[gd])
+            bd, = np.where((np.abs(diff-med) > 3*sig) & gd)
+            nout = len(bd)
+            if nout>0:
+                if verbose:
+                    print('Removing '+str(nout)+' outliers and refitting')
+                flux = flux.copy()
+                err = err.copy()
+                flux[bd] = bestmodel[bd]
+                err[bd] = 1e30
+                # update each visit's data, so the joint continuum ignores them too
+                for i,(fr,p) in enumerate(zip(frs,pspecs)):
+                    p['flux'] = flux[edges[i]:edges[i+1]]
+                    p['err'] = err[edges[i]:edges[i+1]]
+                    fr.setjointcont(p['wave'],p['flux'],p['err'],p['order'],degree=cdegree)
+                try:
+                    pars,pcov = dofit(pars,flux,err)
+                    bestmodel = model(None,*pars)
+                except Exception:
+                    traceback.print_exc()
+                    if verbose:
+                        print('Outlier refit failed, keeping the first-pass fit')
+        perror = np.sqrt(np.diag(pcov))
+        gd = err < 1e9
+        chisq = np.sum(((flux-bestmodel)/err)[gd]**2)/np.sum(gd)
+        visitchisq = []
+        for i in range(nvisits):
+            s = slice(edges[i],edges[i+1])
+            g = err[s] < 1e9
+            visitchisq.append(np.sum(((flux[s]-bestmodel[s])/err[s])[g]**2)/max(np.sum(g),1))
+        if loggrelation:
+            fullpars = fr0.getlogg(pars)
+            fullperror = np.insert(perror,fr0.loggind,0.0)
+        else:
+            fullpars = pars
+            fullperror = perror
+        out.update({'pars':fullpars,'perror':fullperror,'chisq':chisq,'visitchisq':np.array(visitchisq),
+                    'noutlier':nout,'labels':fr0.labels,'success':True})
+        if verbose:
+            print('Best parameters: ',fullpars)
+            print('Chisq: ',chisq)
+    except Exception as e:
+        traceback.print_exc()
+        out['error'] = repr(e)
+    return out
